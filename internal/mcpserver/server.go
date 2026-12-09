@@ -354,7 +354,13 @@ func CorpusSummary(c *docparse.Corpus) CorpusOverview {
 		if d.Distro.Name != "" {
 			products[d.Distro.Name] = true
 		}
+		if d.Product.Name != "" {
+			products[d.Product.Name] = true
+		}
 		for _, v := range d.Distro.Versions {
+			versions[v] = true
+		}
+		for _, v := range d.Product.Versions {
 			versions[v] = true
 		}
 		for j := range d.Chapters {

@@ -43,8 +43,7 @@ c='.result.structuredContent.chapter'
 
 @test "product filter matches the product name" {
 	r=$(mcp_tool list_documents '{"product":"example product"}')
-	xfail "product filter matches Distro.Name instead of Product.Name" "$r" \
-		'.result.structuredContent.documents | map(.id) == ["reference-doc"]'
+	check "$r" '.result.structuredContent.documents | map(.id) == ["reference-doc"]'
 }
 
 @test "table of contents of reference-doc" {

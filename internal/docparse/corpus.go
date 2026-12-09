@@ -383,8 +383,12 @@ func (c *Corpus) Text(ch *Chapter) string {
 // Matches reports whether the document applies to product and version. An empty
 // selector matches everything.
 func (d *Document) Matches(product, version string) bool {
-	if product != "" && !strings.Contains(strings.ToLower(d.Distro.Name), strings.ToLower(product)) {
-		return false
+	if product != "" {
+		p := strings.ToLower(product)
+		if !strings.Contains(strings.ToLower(d.Distro.Name), p) &&
+			!strings.Contains(strings.ToLower(d.Product.Name), p) {
+			return false
+		}
 	}
 	return version == "" || slices.Contains(d.Distro.Versions, version)
 }
