@@ -41,7 +41,9 @@ Environment variables
                   builds to the default location.
   MCP_DOCS        documents the started server serves; default
                   <repo>/reference/markdown. The tests expect the content of
-                  that corpus.
+                  that corpus. Set it to "system" to serve the system
+                  installed document database instead (the server is started
+                  without the -d flag).
   MCP_URL         if set, no server is started and the server running at
                   this endpoint is tested instead, e.g.
                     mcp-server-susedoc -mcp localhost:8080 -d reference/markdown
