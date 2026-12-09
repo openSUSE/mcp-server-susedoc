@@ -1,0 +1,84 @@
+Tests for mcp-server-susedoc
+============================
+
+The tests in this directory talk to a running mcp-server-susedoc over the
+streamable HTTP transport with curl and jq. They are written for bats
+(https://github.com/bats-core/bats-core).
+
+Requirements: bats, curl, jq and go (for building).
+
+Files
+-----
+
+  build.bats       builds the server binary to <repo>/mcp-server-susedoc
+  protocol.bats    MCP handshake, advertised tools, resources and templates
+  documents.bats   list_documents and read_document, paging of chapters
+  resources.bats   the docs:// resources
+  search.bats      search_docs, find_command, define_term and list_glossary
+  test_helper.bash shared helpers, loaded by every test file
+
+Running
+-------
+
+Build the binary first, then run the MCP tests against it:
+
+  bats tests/build.bats
+  bats tests/protocol.bats tests/documents.bats tests/resources.bats tests/search.bats
+
+or everything at once (bats runs the files in alphabetical order, so
+build.bats comes first):
+
+  bats tests/
+
+Every test file starts its own server on a free port of 127.0.0.1, serving
+reference/markdown, and stops it when the file is done.
+
+Environment variables
+---------------------
+
+  MCP_SERVER_BIN  server binary to test; default <repo>/mcp-server-susedoc,
+                  which is the binary built by build.bats. build.bats always
+                  builds to the default location.
+  MCP_DOCS        documents the started server serves; default
+                  <repo>/reference/markdown. The tests expect the content of
+                  that corpus.
+  MCP_URL         if set, no server is started and the server running at
+                  this endpoint is tested instead, e.g.
+                    mcp-server-susedoc -mcp localhost:8080 -d reference/markdown
+                    MCP_URL=http://localhost:8080/mcp bats tests/protocol.bats
+  MCP_PROTOCOL    MCP protocol version sent by the client; default 2025-06-18
+
+Examples:
+
+  MCP_SERVER_BIN=/usr/bin/mcp-server-susedoc bats tests/search.bats
+  bats --filter fuzzy tests/search.bats
+
+Known bugs
+----------
+
+Tests for known bugs use the xfail helper. As long as the bug is present
+the test is reported as skipped ("# skip known bug: ..."). Once the bug is
+fixed the test fails with "known bug seems fixed", as a reminder to turn the
+xfail into a regular check.
+
+Writing tests
+-------------
+
+Load the helper and start the server per file:
+
+  load test_helper
+  setup_file() { mcp_setup_file; }
+  teardown_file() { mcp_teardown_file; }
+
+  @test "ping answers" {
+          r=$(mcp_rpc ping)
+          check "$r" '.result == {}'
+  }
+
+Helpers:
+
+  mcp_rpc METHOD [PARAMS_JSON]  send a JSON-RPC request, print the response
+  mcp_tool NAME [ARGS_JSON]     call a tool
+  mcp_read URI                  read a resource
+  check JSON JQ_FILTER          fail unless the jq filter yields true
+  xfail DESC JSON JQ_FILTER     like check, for a known bug (see above)
