@@ -4,7 +4,8 @@
 #   MCP_SERVER_BIN  server binary to test, default the binary built by
 #                   build.bats: <repo>/mcp-server-susedoc
 #   MCP_DOCS        documents the started server serves, default
-#                   <repo>/reference/markdown
+#                   <repo>/reference/markdown; "system" serves the system
+#                   installed document database instead (no -d flag)
 #   MCP_URL         if set, no server is started and the server running at
 #                   this endpoint is tested, e.g. http://localhost:8080/mcp
 #   MCP_PROTOCOL    MCP protocol version, default 2025-06-18
@@ -33,8 +34,12 @@ mcp_setup_file() {
 		fi
 		local port
 		port=$(_free_port)
+		local -a args=(-mcp "127.0.0.1:$port")
+		if [ "$MCP_DOCS" != system ]; then
+			args+=(-d "$MCP_DOCS")
+		fi
 		# close fd 3 so bats does not wait for the server to exit
-		"$MCP_SERVER_BIN" -mcp "127.0.0.1:$port" -d "$MCP_DOCS" \
+		"$MCP_SERVER_BIN" "${args[@]}" \
 			>"$BATS_FILE_TMPDIR/server.log" 2>&1 3>&- &
 		export MCP_SERVER_PID=$!
 		export MCP_URL="http://127.0.0.1:$port/mcp"
