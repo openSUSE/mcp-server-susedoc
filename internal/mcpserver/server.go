@@ -91,7 +91,7 @@ type searchDocsIn struct {
 	Version string   `json:"version,omitempty" jsonschema:"only documents for this product version"`
 	Scope   string   `json:"scope,omitempty" jsonschema:"where to search within a chapter: 'all' (title, summary and body, default), 'title' or 'summary'"`
 	Limit   int      `json:"limit,omitempty" jsonschema:"maximum number of hits, default 10"`
-	Fuzzy   int      `json:"fuzzy,omitempty" jsonschema:"maximum edit distance for a word to still match, default 1 (0 disables fuzzy)"`
+	Fuzzy   *int     `json:"fuzzy,omitempty" jsonschema:"maximum edit distance for a word to still match, default 1 (0 disables fuzzy)"`
 	Regex   bool     `json:"regex,omitempty" jsonschema:"treat query as a regular expression instead of words"`
 	Docs    []string `json:"docs,omitempty" jsonschema:"only search in the documents with these ids, as returned by list_documents; empty searches the whole corpus"`
 }
@@ -514,12 +514,16 @@ func addTools(srv *mcp.Server, p *PendingCorpus, opts Options) {
 		Description: "Full text search over all chapters. Returns ranked hits with doc_id and chapter_id for read_document.",
 		InputSchema: CreateSearchDocsSchema(loaded),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in searchDocsIn) (*mcp.CallToolResult, SearchDocsOut, error) {
-		debugf("search_docs query=%q product=%q version=%q scope=%q limit=%d fuzzy=%d regex=%v docs=%q", in.Query, in.Product, in.Version, in.Scope, in.Limit, in.Fuzzy, in.Regex, in.Docs)
+		fuzzy := 1
+		if in.Fuzzy != nil {
+			fuzzy = *in.Fuzzy
+		}
+		debugf("search_docs query=%q product=%q version=%q scope=%q limit=%d fuzzy=%d regex=%v docs=%q", in.Query, in.Product, in.Version, in.Scope, in.Limit, fuzzy, in.Regex, in.Docs)
 		c, err := p.Wait(ctx, req)
 		if err != nil {
 			return nil, SearchDocsOut{}, err
 		}
-		out := SearchDocs(c, in.Query, in.Product, in.Version, in.Scope, in.Limit, in.Fuzzy, in.Regex, in.Docs)
+		out := SearchDocs(c, in.Query, in.Product, in.Version, in.Scope, in.Limit, fuzzy, in.Regex, in.Docs)
 		debugf("search_docs result: %d hits", len(out.Hits))
 		return nil, out, nil
 	})

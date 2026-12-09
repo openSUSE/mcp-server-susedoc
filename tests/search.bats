@@ -76,7 +76,7 @@ cmds='.result.structuredContent.commands'
 
 @test "fuzzy defaults to 1" {
 	r=$(mcp_tool search_docs '{"query":"zyper"}')
-	xfail "fuzzy defaults to 0 instead of the documented 1 (omitempty)" "$r" "$hits | length > 0"
+	check "$r" "$hits[0].chapter_id == \"commands\""
 }
 
 @test "find_command finds a command with all words" {
