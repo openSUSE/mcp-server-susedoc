@@ -5,7 +5,7 @@ The tests in this directory talk to a running mcp-server-susedoc over the
 streamable HTTP transport with curl and jq. They are written for bats
 (https://github.com/bats-core/bats-core).
 
-Requirements: bats, curl, jq and go (for building).
+Requirements: bats, curl, jq, grep and go (for building).
 
 Files
 -----
@@ -31,19 +31,27 @@ build.bats comes first):
   bats tests/
 
 Every test file starts its own server on a free port of 127.0.0.1, serving
-reference/markdown, and stops it when the file is done.
+reference/markdown (or the exported dump of it with MCP_IMPORT=1), and stops
+it when the file is done.
 
 Environment variables
 ---------------------
 
-  MCP_SERVER_BIN  server binary to test; default <repo>/mcp-server-susedoc,
-                  which is the binary built by build.bats. build.bats always
-                  builds to the default location.
+  MCP_SERVER_BIN  server binary to test, a path or a command name looked up
+                  in PATH; default <repo>/mcp-server-susedoc, which is the
+                  binary built by build.bats. build.bats always builds to the
+                  default location.
   MCP_DOCS        documents the started server serves; default
-                  <repo>/reference/markdown. The tests expect the content of
-                  that corpus. Set it to "system" to serve the system
-                  installed document database instead (the server is started
-                  without the -d flag).
+                  <repo>/reference/markdown, or "system" if that directory
+                  does not exist, as for the tests installed by the
+                  mcp-server-susedoc-testdoc package. The tests expect the
+                  content of that corpus. "system" serves the system
+                  installed document database (the server is started without
+                  the -d flag); the testdoc package installs the corpus there.
+  MCP_IMPORT      set to 1 to export MCP_DOCS to a dump directory with
+                  -export first and serve that dump with -import, so the
+                  tests exercise the read-back of an imported corpus instead
+                  of the direct read of the sources
   MCP_URL         if set, no server is started and the server running at
                   this endpoint is tested instead, e.g.
                     mcp-server-susedoc -mcp localhost:8080 -d reference/markdown
@@ -52,8 +60,11 @@ Environment variables
 
 Examples:
 
-  MCP_SERVER_BIN=/usr/bin/mcp-server-susedoc bats tests/search.bats
-  bats --filter fuzzy tests/search.bats
+   MCP_SERVER_BIN=/usr/bin/mcp-server-susedoc bats tests/search.bats
+   # tests installed by the mcp-server-susedoc-testdoc package
+   MCP_SERVER_BIN=mcp-server-susedoc bats /usr/share/doc/packages/mcp-server-susedoc/tests/
+   bats --filter fuzzy tests/search.bats
+   MCP_IMPORT=1 bats tests/  # serve the exported dump, not the sources
 
 Known bugs
 ----------

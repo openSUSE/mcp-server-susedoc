@@ -1,18 +1,36 @@
 # Helpers for testing mcp-server-susedoc over streamable HTTP with curl and
 # jq. Load it from a bats file with "load test_helper".
 #
-#   MCP_SERVER_BIN  server binary to test, default the binary built by
-#                   build.bats: <repo>/mcp-server-susedoc
+#   MCP_SERVER_BIN  server binary to test, a path or a command name looked
+#                   up in PATH; default the binary built by build.bats:
+#                   <repo>/mcp-server-susedoc
 #   MCP_DOCS        documents the started server serves, default
-#                   <repo>/reference/markdown; "system" serves the system
-#                   installed document database instead (no -d flag)
+#                   <repo>/reference/markdown, or "system" if that directory
+#                   does not exist (tests installed from a package); "system"
+#                   serves the system installed document database (no -d flag)
+#   MCP_IMPORT      set to 1 to export MCP_DOCS to a dump directory with
+#                   -export first and serve that dump with -import, so the
+#                   tests exercise the read-back of an imported corpus
 #   MCP_URL         if set, no server is started and the server running at
 #                   this endpoint is tested, e.g. http://localhost:8080/mcp
 #   MCP_PROTOCOL    MCP protocol version, default 2025-06-18
 
 ROOT=$(cd "$BATS_TEST_DIRNAME/.." && pwd)
 MCP_SERVER_BIN=${MCP_SERVER_BIN:-$ROOT/mcp-server-susedoc}
-MCP_DOCS=${MCP_DOCS:-$ROOT/reference/markdown}
+# a bare command name like MCP_SERVER_BIN=mcp-server-susedoc is looked up in PATH
+case $MCP_SERVER_BIN in
+*/*) ;;
+*) MCP_SERVER_BIN=$(command -v "$MCP_SERVER_BIN" || echo "$MCP_SERVER_BIN") ;;
+esac
+# the installed tests (testdoc package) come without reference/markdown, the
+# test corpus is installed into the system document database there
+if [ -z "${MCP_DOCS:-}" ]; then
+	if [ -d "$ROOT/reference/markdown" ]; then
+		MCP_DOCS=$ROOT/reference/markdown
+	else
+		MCP_DOCS=system
+	fi
+fi
 MCP_PROTOCOL=${MCP_PROTOCOL:-2025-06-18}
 
 # _free_port: print a free TCP port on localhost.
@@ -35,7 +53,25 @@ mcp_setup_file() {
 		local port
 		port=$(_free_port)
 		local -a args=(-mcp "127.0.0.1:$port")
-		if [ "$MCP_DOCS" != system ]; then
+		if [ -n "${MCP_IMPORT:-}" ]; then
+			if [ "$MCP_DOCS" = system ]; then
+				echo "MCP_IMPORT needs a path in MCP_DOCS, not system" >&2
+				return 1
+			fi
+			# export the corpus to a dump and serve it back through -import,
+			# so the tests run against the imported dump, not the direct read
+			local dumpdir
+			dumpdir=$(mktemp -d "$BATS_FILE_TMPDIR/import-dump.XXXXXX")
+			if ! "$MCP_SERVER_BIN" -d "$MCP_DOCS" -export "$dumpdir" \
+				>>"$BATS_FILE_TMPDIR/server.log" 2>&1; then
+				echo "exporting the corpus to $dumpdir failed, log:" >&2
+				cat "$BATS_FILE_TMPDIR/server.log" >&2
+				return 1
+			fi
+			args+=(-import "$dumpdir")
+		elif [ "$MCP_DOCS" = system ]; then
+			:
+		else
 			args+=(-d "$MCP_DOCS")
 		fi
 		# close fd 3 so bats does not wait for the server to exit
@@ -90,7 +126,11 @@ mcp_init() {
 	hdrs=$(curl -sS --max-time 60 -o /dev/null -D - \
 		-H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
 		-d "$body" "$MCP_URL") || { echo "cannot reach $MCP_URL" >&2; return 1; }
-	MCP_SESSION=$(awk 'tolower($1)=="mcp-session-id:" {print $2}' <<<"$hdrs" | tr -d '\r')
+	MCP_SESSION=$(grep -i '^mcp-session-id:' <<<"$hdrs" | cut -d' ' -f2 | tr -d '\r')
+	if [ -z "$MCP_SESSION" ]; then
+		echo "no Mcp-Session-Id in the initialize response from $MCP_URL" >&2
+		return 1
+	fi
 	export MCP_SESSION
 	_post '{"jsonrpc":"2.0","method":"notifications/initialized"}' >/dev/null
 }
