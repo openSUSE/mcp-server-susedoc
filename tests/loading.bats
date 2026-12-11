@@ -197,14 +197,11 @@ docs='[.result.structuredContent.documents[].id]'
 }
 
 @test "http: -loadtimeout stops a load stuck on a read" {
+	# the import waits for every file it started to read, so a read that
+	# never returns (a named pipe no writer opens) must not keep the server
+	# from giving up when -loadtimeout fires
 	http_start -import "$GATED" -loadtimeout 1s
-	if ! http_wait_exit 5; then
-		# the import waits for every file it started to read, a read that
-		# never returns keeps the server from ever giving up
-		skip "known bug: -mcp with -loadtimeout hangs on a blocked read"
-	fi
-	echo "known bug seems fixed, make it a check: -loadtimeout hangs on a blocked read"
+	http_wait_exit 5
 	[ "$HTTP_STATUS" -ne 0 ]
 	grep -q 'error reading input' "$HTTP_LOG"
-	false
 }
