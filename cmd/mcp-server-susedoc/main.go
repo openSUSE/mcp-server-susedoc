@@ -141,11 +141,32 @@ func main() {
 		return
 	}
 
-	loadCtx, cancel := context.Background(), context.CancelFunc(func() {})
-	if *loadTimeout > 0 {
-		loadCtx, cancel = context.WithTimeout(loadCtx, *loadTimeout)
+	loadCtx, cancel := context.WithCancel(context.Background())
+	type loadResult struct {
+		corpus *docparse.Corpus
+		err    error
 	}
-	corpus, err := load(loadCtx)
+	loadDone := make(chan loadResult, 1)
+	go func() {
+		c, err := load(loadCtx)
+		loadDone <- loadResult{c, err}
+	}()
+	// A read that never returns (e.g. a named pipe that no writer opens) blocks
+	// os.Open in a syscall that context cancellation cannot interrupt, so load
+	// never returns; a deadline that forces the exit below unblocks the server.
+	var deadline <-chan time.Time
+	if *loadTimeout > 0 {
+		deadline = time.After(*loadTimeout)
+	}
+	var corpus *docparse.Corpus
+	var err error
+	select {
+	case r := <-loadDone:
+		corpus, err = r.corpus, r.err
+	case <-deadline:
+		fmt.Fprintf(os.Stderr, "error reading input: timed out after %s\n", *loadTimeout)
+		os.Exit(1)
+	}
 	cancel()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error reading input:", err)
