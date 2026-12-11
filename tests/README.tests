@@ -15,7 +15,17 @@ Files
   documents.bats   list_documents and read_document, paging of chapters
   resources.bats   the docs:// resources
   search.bats      search_docs, find_command, define_term and list_glossary
+  loading.bats     a corpus that is still loading: the stdio server answers
+                   the handshake right away and tool calls wait for the
+                   corpus, -loadwait, -loadtimeout, progress notifications,
+                   tools/list_changed; the http server listens only once the
+                   corpus is loaded
+  empty.bats       no usable documents: empty, missing or broken dumps, an
+                   empty source directory, a document without chapters
+  bigdump.bats     a generated big dump that takes seconds to read
   test_helper.bash shared helpers, loaded by every test file
+  loading_helper.bash helpers for loading, empty and bigdump: a stdio client
+                   over a named pipe, gated and big dumps
 
 Running
 -------
@@ -57,6 +67,23 @@ Environment variables
                     mcp-server-susedoc -mcp localhost:8080 -d reference/markdown
                     MCP_URL=http://localhost:8080/mcp bats tests/protocol.bats
   MCP_PROTOCOL    MCP protocol version sent by the client; default 2025-06-18
+  MCP_BIG_DOCS    number of documents in the dump of bigdump.bats, default
+                  2000 (about 160 MB); raise it if tests there are skipped as
+                  the dump was read too fast
+
+Startup tests
+-------------
+
+loading.bats, empty.bats and bigdump.bats start their own servers, mostly in
+the default stdio mode, as only that one loads the corpus in the background.
+They ignore MCP_IMPORT and are skipped if MCP_URL is set. They build their
+dumps from an export of MCP_DOCS.
+
+loading.bats keeps the corpus loading for as long as a test wants: the dump
+directory it serves holds a named pipe zz-gate.json, and reading the dump
+blocks until the test writes a document into it. bigdump.bats instead races a
+real, slow load; checks that need the load to still be running are skipped
+if it was already done.
 
 Examples:
 
