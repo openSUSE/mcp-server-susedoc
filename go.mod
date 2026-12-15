@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/gomarkdown/markdown v0.0.0-20261206212324-bf64957bfb2a
 	github.com/google/jsonschema-go v0.4.4
-	github.com/hbollon/go-edlib v1.8.0
+	github.com/hbollon/go-edlib v1.9.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/stretchr/testify v1.12.1
 	golang.org/x/sync v0.25.0
