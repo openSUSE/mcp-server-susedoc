@@ -615,6 +615,7 @@ func addResources(srv *mcp.Server, p *PendingCorpus, opts Options) {
 		// the #section_id of a reference uri names a section, the whole chapter is returned
 		path, _, _ := strings.Cut(strings.TrimPrefix(uri, "docs://"), "#")
 		docID, chapterID, _ := strings.Cut(path, "/")
+		debugf("reading document doc_id=%q chapter_id=%q", docID, chapterID)
 		out, err := BuildReadDocument(c, ReadDocumentIn{DocID: docID, ChapterID: chapterID}, opts.MaxChars)
 		if err != nil {
 			return nil, mcp.ResourceNotFoundError(uri)

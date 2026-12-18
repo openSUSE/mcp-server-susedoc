@@ -102,6 +102,7 @@ func (l *Loader) Read(name string) (docparse.Part, error) {
 	}
 	doc.ID = dcDocID(name)
 	doc.Glossary = glossary
+	debugf("read %s: document %s with %d chapters", name, doc.ID, len(doc.Chapters))
 	return docparse.Part{
 		Documents: []docparse.Document{doc},
 		Glossary:  glossary,

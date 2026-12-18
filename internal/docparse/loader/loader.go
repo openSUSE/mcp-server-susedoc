@@ -132,6 +132,7 @@ func Load(ctx context.Context, files []DocFile) (*docparse.Corpus, error) {
 	for i := range order {
 		debug.Warn("loader", errs[i])
 		c.Add(parts[i])
+		parts[i] = docparse.Part{} // its chapters refer to their text now
 	}
 	if len(c.Documents) == 0 {
 		return nil, fmt.Errorf("no usable documents found")

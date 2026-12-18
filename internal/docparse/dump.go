@@ -125,7 +125,7 @@ func (c *Corpus) DumpDocument(w io.Writer, d *Document) error {
 			Commands: ch.Commands, Sections: ch.Sections, Xrefs: ch.Xrefs,
 			Text: c.Text(ch),
 		})
-		terms = append(terms, c.termsIn(ch.Prose)...)
+		terms = append(terms, c.chapterTermsOf(ch)...)
 	}
 	slices.SortFunc(terms, func(a, b string) int { return strings.Compare(strings.ToLower(a), strings.ToLower(b)) })
 	terms = slices.CompactFunc(terms, strings.EqualFold)
@@ -167,12 +167,14 @@ func (c *Corpus) Import(ctx context.Context, path string) error {
 				errs[i] = fmt.Errorf("%s: %w", name, err)
 				return nil
 			}
-			parts[i], err = loadFile(f, i)
+			parts[i], err = loadFile(f, name, nil)
 			_ = f.Close()
 			if err != nil {
 				errs[i] = fmt.Errorf("%s: %w", name, err)
 			}
-			debug.Printf("import", "imported %s", name)
+			for _, d := range parts[i].Documents {
+				debug.Printf("import", "imported %s: document %s with %d chapters", name, d.ID, len(d.Chapters))
+			}
 			return nil
 		})
 	}
@@ -180,8 +182,9 @@ func (c *Corpus) Import(ctx context.Context, path string) error {
 		return err
 	}
 	// a file that cannot be read leaves an empty part
-	for _, p := range parts {
-		c.Add(p)
+	for i := range parts {
+		c.Add(parts[i])
+		parts[i] = Part{} // its chapters only refer to the dump file now
 	}
 	return errors.Join(errs...)
 }
@@ -229,10 +232,11 @@ func dumpFiles(path string, seen map[string]bool) ([]string, error) {
 }
 
 // Load reads one dump file written by DumpDocument from r and adds its
-// document, glossary and lines to c, as Add does. Finish must be called once c
-// is complete.
+// document, glossary and text to c, as Add does. The chapter texts are not
+// read from r but kept as they are read: r is a stream, so the text of each
+// chapter is held in memory. Finish must be called once c is complete.
 func (c *Corpus) Load(r io.Reader) error {
-	p, err := loadFile(r, len(c.Documents))
+	p, err := loadFile(r, "", c.texts)
 	if err != nil {
 		return err
 	}
@@ -240,11 +244,15 @@ func (c *Corpus) Load(r io.Reader) error {
 	return nil
 }
 
-// loadFile reads one dump file written by DumpDocument from r into a Part,
-// with the document offset giving each chapter's lines a unique key. Adding
-// the Part to a corpus is the caller's job, so it can be done after the files
-// are all read, in order.
-func loadFile(r io.Reader, offset int) (Part, error) {
+// loadFile reads one dump file written by DumpDocument from r into a Part.
+// The chapters refer to their text where it is kept, not in the Part: if
+// name is the path of the dump file, the chapter text is read from it when
+// the chapter is served, see textStore.get; if name is "" (the dump was read
+// from a stream that cannot be read again) the text is kept in the store
+// instead. The offset is not used, as the chapter index within a file is
+// unique. Adding the Part to a corpus is the caller's job, so it can be done
+// after the files are all read, in order.
+func loadFile(r io.Reader, name string, store *textStore) (Part, error) {
 	var in dumpFile
 	if err := json.NewDecoder(r).Decode(&in); err != nil {
 		return Part{}, err
@@ -257,22 +265,25 @@ func loadFile(r io.Reader, offset int) (Part, error) {
 		ID: d.ID, Title: d.Title, Summary: d.Summary, Distro: d.Distro, Product: d.Product,
 		License: d.License, Glossary: in.Glossary, Chapters: make([]Chapter, 0, len(d.Chapters)),
 	}
-	p := Part{Lines: map[string][]string{}, Glossary: in.Glossary}
+	p := Part{Glossary: in.Glossary}
 	for j := range d.Chapters {
 		ch := &d.Chapters[j]
 		lines := strings.Split(ch.Text, "\n")
-		// the document offset is unique within the corpus, unlike the document id
-		key := fmt.Sprintf("dump\x00%d\x00%d", offset, j)
-		p.Lines[key] = lines
 		prose := ch.Text
 		if ProseOf != nil {
 			prose = ProseOf(lines)
 		}
-		doc.Chapters = append(doc.Chapters, Chapter{
+		corpusChapter := Chapter{
 			ID: ch.ID, Title: ch.Title, Summary: ch.Summary, File: ch.File,
 			Commands: ch.Commands, Sections: ch.Sections, Xrefs: ch.Xrefs,
-			LinesKey: key, Start: 1, End: uint(len(lines)), Prose: prose,
-		})
+			Start: 1, End: uint(len(lines)), Prose: prose,
+		}
+		if name != "" {
+			corpusChapter.text = dumpChapterRef(name, j)
+		} else {
+			corpusChapter.text = store.memRef(ch.Text)
+		}
+		doc.Chapters = append(doc.Chapters, corpusChapter)
 	}
 	p.Documents = append(p.Documents, doc)
 	return p, nil

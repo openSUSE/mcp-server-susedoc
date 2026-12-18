@@ -11,24 +11,59 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/hbollon/go-edlib"
 )
 
-// Corpus is the set of all parsed documents together with the merged glossary
-// and the raw lines of every source file, so that chapter text can be served
-// on demand.
+// Corpus is the set of all parsed documents together with the merged glossary.
+// The markdown of the chapters is not kept on the heap: chapters loaded from a
+// dump file refer to their dump file, whose text is read when the chapter is
+// served, and chapters parsed from sources are kept in a text store (see
+// textStore); search runs on an inverted index built by Finish, so it does not
+// need the text.
 type Corpus struct {
 	Documents []Document               `json:"documents" yaml:"documents"`
 	Glossary  map[string]GlossaryEntry `json:"glossary" yaml:"glossary"` // key: lower case term
 
-	lines     map[string][]string  // source -> lines, see Chapter.LinesKey
+	texts     *textStore           // the markdown of the chapters parsed from sources, see Text
 	termDocs  map[string][]string  // glossary term -> ids of documents that use it
 	ids       map[string]int       // document ids handed out, see AddDocument
-	df        map[string]int       // number of chapters containing a word, for search
+	keys      []string             // sorted glossary keys, see Finish
 	total     int                  // number of chapters
+	chapters  []chapterLoc         // every chapter, in document order, see posting
+	index     map[string]wordIndex // word -> the chapters it occurs in, for search
+	bigTF     map[bigTF]uint32     // term frequencies too big for a posting
 	commands  []CommandHit         // every command of every chapter, see FindCommand
 	xrefIndex map[string][]xrefLoc // navigable targets of every xml:id, see Finish
+}
+
+// chapterLoc is the position of a chapter in Corpus.Documents.
+type chapterLoc struct{ doc, chapter int32 }
+
+// wordIndex is the search index of one word: the chapters it occurs in and
+// its document frequency, the number of chapters it occurs in the title or
+// text of (and not just in the summary).
+type wordIndex struct {
+	postings []posting
+	df       int32
+}
+
+// posting is how often a word occurs in one chapter, in its text (including
+// the heading), title and summary. chapter indexes Corpus.chapters. It is
+// kept small, as there is one for every distinct word of every chapter: a tf
+// of math.MaxUint16 means the real one is in Corpus.bigTF, title and summary
+// are saturated.
+type posting struct {
+	chapter        int32
+	tf             uint16
+	title, summary uint8
+}
+
+// bigTF is the key of a term frequency that does not fit in a posting.
+type bigTF struct {
+	word    string
+	chapter int32
 }
 
 // xrefLoc is where a cross reference linkend navigates to within the corpus: a
@@ -46,7 +81,7 @@ type xrefLoc struct {
 type Part struct {
 	Documents []Document
 	Glossary  []GlossaryEntry
-	Lines     map[string][]string // see Corpus.AddLines
+	Lines     map[string][]string // source lines the chapters refer to, see Corpus.Add
 }
 
 // Merge appends the documents, glossary and lines of q to p.
@@ -59,34 +94,53 @@ func (p *Part) Merge(q Part) {
 	maps.Copy(p.Lines, q.Lines)
 }
 
-// NewCorpus returns an empty corpus for a parser to fill with AddLines,
-// AddDocument and AddGlossary. Finish must be called once it is complete.
+// NewCorpus returns an empty corpus for a parser to fill. Finish must be
+// called once it is complete.
 func NewCorpus() *Corpus {
-	return &Corpus{Documents: []Document{}, Glossary: map[string]GlossaryEntry{}, lines: map[string][]string{}, ids: map[string]int{}}
+	return &Corpus{
+		Documents: []Document{}, Glossary: map[string]GlossaryEntry{},
+		texts: &textStore{}, ids: map[string]int{},
+	}
 }
 
-// Add merges the documents, glossary and lines of p into the corpus.
+// Close releases the chapter text kept in memory. The corpus must not be used
+// after.
+func (c *Corpus) Close() error {
+	return c.texts.close()
+}
+
+// Add merges the documents, glossary and lines of p into the corpus. The
+// lines are moved to the text store along with the chapters referring to
+// them and are not kept, so the documents of p must not refer to lines of
+// another part, and p.Lines can be dropped by the caller.
 func (c *Corpus) Add(p Part) {
-	for k, lines := range p.Lines {
-		c.AddLines(k, lines)
-	}
 	for _, doc := range p.Documents {
-		c.AddDocument(doc)
+		c.AddDocument(doc, p.Lines)
 	}
 	c.AddGlossary(p.Glossary)
 }
 
-// AddLines stores the lines of a source; chapters refer to them by their
-// LinesKey and their Start and End line.
-func (c *Corpus) AddLines(key string, lines []string) {
-	c.lines[key] = lines
+// AddDocument appends doc, with a numeric suffix added to its id if the id is
+// already taken. The text of its chapters whose LinesKey is in lines is moved
+// to the text store.
+func (c *Corpus) AddDocument(doc Document, lines map[string][]string) {
+	doc.ID = UniqueID(c.ids, doc.ID)
+	doc.Chapters = slices.Clone(doc.Chapters) // the chapters get their text set
+	for i := range doc.Chapters {
+		c.storeText(&doc.Chapters[i], lines)
+	}
+	c.Documents = append(c.Documents, doc)
 }
 
-// AddDocument appends doc, with a numeric suffix added to its id if the id is
-// already taken.
-func (c *Corpus) AddDocument(doc Document) {
-	doc.ID = UniqueID(c.ids, doc.ID)
-	c.Documents = append(c.Documents, doc)
+// storeText moves the text of ch from its source lines to the text store, if
+// it is not stored yet and its lines are in lines.
+func (c *Corpus) storeText(ch *Chapter, lines map[string][]string) {
+	if ch.text.set {
+		return
+	}
+	if src, ok := lines[ch.LinesKey]; ok {
+		ch.text = c.texts.memRef(linesText(src, ch.Start, ch.End))
+	}
 }
 
 // AddGlossary merges entries into the corpus glossary. The guides share their
@@ -108,9 +162,13 @@ func (c *Corpus) term(term string) *GlossaryEntry {
 	return &e
 }
 
-// Finish compiles the glossary matchers and builds the document frequencies
-// used by search and the index of commands used by FindCommand. Which glossary
-// terms a chapter mentions is computed on demand, when the chapter is served.
+// Finish matches the glossary against the prose of every chapter and drops the
+// prose, and builds the search index and the index of commands used by
+// FindCommand.
+//
+// The glossary is matched against a chapter only once: Finish can be called
+// again after adding more documents, but glossary entries added in between are
+// not matched against the chapters finished before.
 func (c *Corpus) Finish() {
 	_ = c.FinishContext(context.Background())
 }
@@ -124,13 +182,15 @@ func (c *Corpus) FinishContext(ctx context.Context) error {
 		e.needles = glossaryNeedles(e.Term)
 		c.Glossary[term] = e
 	}
+	c.keys = c.sortedGlossary()
 	c.total = 0
-	c.df = map[string]int{}
+	c.chapters = nil
+	c.index = map[string]wordIndex{}
+	c.bigTF = map[bigTF]uint32{}
 	c.commands = nil
 	c.xrefIndex = map[string][]xrefLoc{}
 	c.termDocs = map[string][]string{}
-	chapterTerms, err := c.chapterTerms(ctx)
-	if err != nil {
+	if err := c.chapterTerms(ctx); err != nil {
 		return err
 	}
 	for d := range c.Documents {
@@ -139,7 +199,7 @@ func (c *Corpus) FinishContext(ctx context.Context) error {
 		for i := range doc.Chapters {
 			c.total++
 			ch := &doc.Chapters[i]
-			for _, term := range chapterTerms[d][i] {
+			for _, term := range ch.terms {
 				seenTerms[term] = true
 			}
 			// The chapter id navigates to the whole chapter.
@@ -154,42 +214,111 @@ func (c *Corpus) FinishContext(ctx context.Context) error {
 			for _, cmd := range ch.Commands {
 				c.commands = append(c.commands, CommandHit{Command: cmd, DocID: doc.ID, ChapterID: ch.ID, Title: ch.Title})
 			}
-			seen := map[string]bool{}
-			for _, w := range words(ch.Title + " " + c.Text(ch)) {
-				if !seen[w] {
-					seen[w] = true
-					c.df[w]++
-				}
-			}
+			c.indexChapter(d, i)
 		}
 		for term := range seenTerms {
 			c.termDocs[term] = append(c.termDocs[term], doc.ID)
 		}
 	}
+	c.compactIndex()
 	return nil
 }
 
-// chapterTerms returns termsIn for the prose of every chapter, indexed by
-// document and chapter. Matching the glossary is the slow part of Finish, so
-// the chapters are spread over all CPUs. It stops once ctx is done.
-func (c *Corpus) chapterTerms(ctx context.Context) ([][][]string, error) {
+// indexChapter adds chapter i of document d to the search index.
+func (c *Corpus) indexChapter(d, i int) {
+	ch := &c.Documents[d].Chapters[i]
+	idx := int32(len(c.chapters))
+	c.chapters = append(c.chapters, chapterLoc{int32(d), int32(i)})
+	body, title, summary := wordCounts(words(c.Text(ch))), wordCounts(words(ch.Title)), wordCounts(words(ch.Summary))
+	add := func(w string) {
+		e, ok := c.index[w]
+		if !ok {
+			// w is a substring of the chapter text, which the key would
+			// keep alive otherwise
+			w = strings.Clone(w)
+		}
+		if n := len(e.postings); n > 0 && e.postings[n-1].chapter == idx {
+			return // already added for this chapter
+		}
+		p := posting{
+			chapter: idx, tf: uint16(min(body[w], math.MaxUint16)),
+			title: uint8(min(title[w], math.MaxUint8)), summary: uint8(min(summary[w], math.MaxUint8)),
+		}
+		if p.tf == math.MaxUint16 {
+			c.bigTF[bigTF{w, idx}] = uint32(body[w])
+		}
+		e.postings = append(e.postings, p)
+		if body[w] > 0 || title[w] > 0 {
+			e.df++
+		}
+		c.index[w] = e
+	}
+	for w := range body {
+		add(w)
+	}
+	for w := range title {
+		add(w)
+	}
+	for w := range summary {
+		add(w)
+	}
+}
+
+// compactIndex moves all postings to one array of the exact size, dropping
+// the spare capacity the posting lists grew while the index was built.
+func (c *Corpus) compactIndex() {
+	n := 0
+	for _, e := range c.index {
+		n += len(e.postings)
+	}
+	all := make([]posting, 0, n)
+	for w, e := range c.index {
+		start := len(all)
+		all = append(all, e.postings...)
+		e.postings = all[start:len(all):len(all)]
+		c.index[w] = e
+	}
+}
+
+// tf returns the term frequency of posting p of word w.
+func (c *Corpus) tf(w string, p posting) int {
+	if p.tf == math.MaxUint16 {
+		return int(c.bigTF[bigTF{w, p.chapter}])
+	}
+	return int(p.tf)
+}
+
+// wordCounts returns how often each word occurs in ws.
+func wordCounts(ws []string) map[string]int {
+	out := make(map[string]int, len(ws))
+	for _, w := range ws {
+		out[w]++
+	}
+	return out
+}
+
+// chapterTerms sets the glossary terms of every chapter that does not have
+// them yet, see termsIn, and drops its prose. Matching the glossary is the
+// slow part of Finish, so the chapters are spread over all CPUs. It stops once
+// ctx is done.
+func (c *Corpus) chapterTerms(ctx context.Context) error {
 	type job struct{ doc, chapter int }
-	out := make([][][]string, len(c.Documents))
 	jobs := make(chan job)
 	var wg sync.WaitGroup
 	for range runtime.GOMAXPROCS(0) {
 		wg.Go(func() {
 			for j := range jobs {
-				out[j.doc][j.chapter] = c.termsIn(c.Documents[j.doc].Chapters[j.chapter].Prose)
+				ch := &c.Documents[j.doc].Chapters[j.chapter]
+				ch.terms, ch.termsDone, ch.Prose = c.termsIn(ch.Prose), true, ""
 			}
 		})
-	}
-	for d := range c.Documents {
-		out[d] = make([][]string, len(c.Documents[d].Chapters))
 	}
 queue:
 	for d := range c.Documents {
 		for i := range c.Documents[d].Chapters {
+			if c.Documents[d].Chapters[i].termsDone {
+				continue
+			}
 			select {
 			case jobs <- job{d, i}:
 			case <-ctx.Done():
@@ -199,10 +328,7 @@ queue:
 	}
 	close(jobs)
 	wg.Wait()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return ctx.Err()
 }
 
 // XrefTargets resolves the chapter's cross references against the whole corpus.
@@ -306,7 +432,11 @@ func glossaryNeedles(term string) []string {
 func (c *Corpus) termsIn(text string) []string {
 	var out []string
 	lower := strings.ToLower(text)
-	for _, term := range c.sortedGlossary() {
+	keys := c.keys
+	if keys == nil {
+		keys = c.sortedGlossary()
+	}
+	for _, term := range keys {
 		e := c.Glossary[term]
 		for i, re := range e.match {
 			if i < len(e.needles) && !strings.Contains(lower, e.needles[i]) {
@@ -324,7 +454,16 @@ func (c *Corpus) termsIn(text string) []string {
 // GlossaryForChapter returns the glossary entries mentioned in the chapter's
 // prose, in term order.
 func (c *Corpus) GlossaryForChapter(ch *Chapter) []GlossaryEntry {
-	return c.GlossaryFor(c.termsIn(ch.Prose))
+	return c.GlossaryFor(c.chapterTermsOf(ch))
+}
+
+// chapterTermsOf returns the glossary terms the chapter's prose mentions, as
+// set by Finish, or matched now for a chapter Finish did not see.
+func (c *Corpus) chapterTermsOf(ch *Chapter) []string {
+	if ch.termsDone {
+		return ch.terms
+	}
+	return c.termsIn(ch.Prose)
 }
 
 // GlossaryForText returns the definitions of all glossary terms mentioned in
@@ -370,14 +509,24 @@ func (d *Document) Chapter(id string) *Chapter {
 	return nil
 }
 
-// Text returns the markdown of the chapter.
+// Text returns the markdown of the chapter, read from where its text is kept.
+// It is "" for a chapter whose text is not stored.
 func (c *Corpus) Text(ch *Chapter) string {
-	lines := c.lines[ch.LinesKey]
-	start, end := int(ch.Start)-1, min(int(ch.End), len(lines))
-	if start < 0 || start >= end {
+	if ch.text.set {
+		return c.texts.get(ch.text)
+	}
+	return ""
+}
+
+// linesText joins the source lines src from the start to the end line, both
+// 1-based with end used as the exclusive Go slice bound; see Chapter.Start and
+// Chapter.End.
+func linesText(src []string, start, end uint) string {
+	s, e := int(start)-1, min(int(end), len(src))
+	if s < 0 || s >= e {
 		return ""
 	}
-	return strings.Join(lines[start:end], "\n")
+	return strings.Join(src[s:e], "\n")
 }
 
 // Matches reports whether the document applies to product and version. An empty
@@ -448,73 +597,139 @@ func docIn(docIDs []string, id string) bool {
 }
 
 // searchWords scores each chapter that passes the product/version filter by
-// how well the words of query match it, and returns them best first. With
-// scope "title" or "summary" only the chapter title or summary is searched,
-// and the hit snippet is taken from that field instead of the body.
+// how well the words of query match it, and returns them best first. The
+// scores are taken from the search index; only the text of the hits returned
+// is read, for their snippet. With scope "title" or "summary" only the chapter
+// title or summary is searched, and the hit snippet is taken from that field
+// instead of the body.
+//
+// A chapter's score is the sum of the tf-idf contributions of the query words,
+// see wordHits: idf(w) times the log of the number of (fuzzy) matches of w in
+// the chapter text, with an exact match in the title counted three times and
+// in the summary counted once. The total is scaled by the fraction of query
+// words matched, so a chapter containing all of them ranks above one
+// containing only some.
 func (c *Corpus) searchWords(query, product, version, scope string, limit, fuzzy int, docIDs []string) []SearchHit {
 	q := words(query)
 	if len(q) == 0 {
 		return nil
 	}
-	var hits []SearchHit
-	for d := range c.Documents {
-		doc := &c.Documents[d]
-		if !doc.Matches(product, version) || !docIn(docIDs, doc.ID) {
-			continue
-		}
-		for i := range doc.Chapters {
-			ch := &doc.Chapters[i]
-			raw := c.Text(ch)
-			body, title, summary := words(raw), words(ch.Title), words(ch.Summary)
-			switch scope {
-			case "title":
-				body, summary = nil, nil
-			case "summary":
-				body, title = nil, nil
+	type acc struct {
+		score   float64
+		matched int
+	}
+	accs := map[int32]*acc{}
+	for _, w := range q {
+		idf := math.Log(1 + float64(c.total)/float64(1+c.index[w].df))
+		for chapter, h := range c.wordHits(w, scope, fuzzy) {
+			s := (math.Log(1+float64(h.tf)) + 3*float64(h.title) + float64(h.summary)) * idf
+			a := accs[chapter]
+			if a == nil {
+				a = &acc{}
+				accs[chapter] = a
 			}
-			score, matched := c.chapterScore(body, title, summary, q, fuzzy)
-			if matched > 0 {
-				hits = append(hits, newSearchHit(doc, ch, raw, scope, q, score))
+			if s > 0 {
+				a.matched++
 			}
+			a.score += s
 		}
 	}
-	sort.SliceStable(hits, func(i, j int) bool { return hits[i].Score > hits[j].Score })
-	if limit > 0 && len(hits) > limit {
-		hits = hits[:limit]
+	type scored struct {
+		loc   chapterLoc
+		score float64
+	}
+	var found []scored
+	inDoc := map[int32]bool{}
+	// in chapter order, which is document order, so equal scores keep it
+	for _, chapter := range slices.Sorted(maps.Keys(accs)) {
+		a := accs[chapter]
+		if a.matched == 0 {
+			continue
+		}
+		loc := c.chapters[chapter]
+		ok, seen := inDoc[loc.doc]
+		if !seen {
+			doc := &c.Documents[loc.doc]
+			ok = doc.Matches(product, version) && docIn(docIDs, doc.ID)
+			inDoc[loc.doc] = ok
+		}
+		if !ok {
+			continue
+		}
+		score := a.score * (float64(a.matched) / float64(len(q)))
+		found = append(found, scored{loc, math.Round(score*100) / 100})
+	}
+	sort.SliceStable(found, func(i, j int) bool { return found[i].score > found[j].score })
+	if limit > 0 && len(found) > limit {
+		found = found[:limit]
+	}
+	var hits []SearchHit
+	for _, f := range found {
+		doc := &c.Documents[f.loc.doc]
+		ch := &doc.Chapters[f.loc.chapter]
+		raw := ""
+		if scope != "title" && scope != "summary" {
+			raw = c.Text(ch)
+		}
+		hits = append(hits, newSearchHit(doc, ch, raw, scope, q, f.score))
 	}
 	return hits
 }
 
-// chapterScore returns the tf-idf score of a chapter for the query words q and
-// the number of those words it matched. The total is scaled by the fraction of
-// query words matched, so a chapter containing all of them ranks above one
-// containing only some.
-func (c *Corpus) chapterScore(text, title, summary []string, q []string, fuzzy int) (score float64, matched int) {
-	for _, w := range q {
-		s := c.wordScore(text, title, summary, w, fuzzy)
-		if s > 0 {
-			matched++
+// wordHit is how often a query word matched in a chapter's text, title and
+// summary.
+type wordHit struct{ tf, title, summary int }
+
+// wordHits returns, by chapter, how often w occurs in the chapters' text,
+// title and summary, as far as scope searches them. In the text every word
+// within fuzzy edits of w counts (fuzzy 0 = exact only, 1 = a single typo, 2
+// = two), in the title and summary only exact matches do.
+func (c *Corpus) wordHits(w, scope string, fuzzy int) map[int32]wordHit {
+	inTitle, inSummary := scope != "summary", scope != "title"
+	inBody := inTitle && inSummary
+	out := map[int32]wordHit{}
+	for _, p := range c.index[w].postings {
+		var h wordHit
+		if inBody {
+			h.tf = c.tf(w, p)
 		}
-		score += s
+		if inTitle {
+			h.title = int(p.title)
+		}
+		if inSummary {
+			h.summary = int(p.summary)
+		}
+		if h != (wordHit{}) {
+			out[p.chapter] = h
+		}
 	}
-	if matched > 0 {
-		score *= float64(matched) / float64(len(q))
+	if !inBody || fuzzy <= 0 {
+		return out
 	}
-	return score, matched
+	n := utf8.RuneCountInString(w)
+	for v, e := range c.index {
+		// the difference in length is a lower bound of the distance
+		if d := utf8.RuneCountInString(v) - n; v == w || d > fuzzy || d < -fuzzy {
+			continue
+		}
+		if edlib.LevenshteinDistance(w, v) > fuzzy {
+			continue
+		}
+		for _, p := range e.postings {
+			if p.tf > 0 {
+				h := out[p.chapter]
+				h.tf += c.tf(v, p)
+				out[p.chapter] = h
+			}
+		}
+	}
+	return out
 }
 
-// wordScore is the tf-idf contribution of one query word w: idf(w) times the
-// log of the number of (fuzzy) matches of w in the chapter text, with an exact
-// match in the title counted three times and in the summary counted once.
-func (c *Corpus) wordScore(text, title, summary []string, w string, fuzzy int) float64 {
-	idf := math.Log(1 + float64(c.total)/float64(1+c.df[w]))
-	tf := math.Log(1 + float64(fuzzyCount(text, w, fuzzy)))
-	return (tf + 3*float64(count(title, w)) + float64(count(summary, w))) * idf
-}
-
-// newSearchHit assembles the hit for chapter ch of document doc. With scope
-// "title" or "summary" the snippet is taken from that field of the chapter
-// instead of the body, since that is all the search looked at.
+// newSearchHit assembles the hit for chapter ch of document doc, with raw the
+// chapter text. With scope "title" or "summary" the snippet is taken from that
+// field of the chapter instead of the body, since that is all the search
+// looked at, and raw is not needed.
 func newSearchHit(doc *Document, ch *Chapter, raw, scope string, q []string, score float64) SearchHit {
 	return SearchHit{
 		DocID: doc.ID, ChapterID: ch.ID, Document: doc.Title, Title: ch.Title,
@@ -536,7 +751,8 @@ func scopeSnippet(raw string, ch *Chapter, scope string, q []string) string {
 
 // searchRegex matches the regular expression query against each chapter's
 // title, summary and text (as restricted by scope) and returns the hits in
-// document order. An invalid pattern yields no hits.
+// document order. An invalid pattern yields no hits. The text of every
+// chapter is read from the text store, so this is slower than searchWords.
 func (c *Corpus) searchRegex(query, product, version, scope string, limit int, docIDs []string) []SearchHit {
 	re, err := regexp.Compile(query)
 	if err != nil {
@@ -550,11 +766,16 @@ func (c *Corpus) searchRegex(query, product, version, scope string, limit int, d
 		}
 		for i := range doc.Chapters {
 			ch := &doc.Chapters[i]
-			raw := c.Text(ch)
-			if (scope != "summary" && re.MatchString(ch.Title)) ||
-				(scope != "title" && re.MatchString(ch.Summary)) ||
-				(scope == "all" && re.MatchString(raw)) {
+			if (scope != "summary" && re.MatchString(ch.Title)) || (scope != "title" && re.MatchString(ch.Summary)) {
+				raw := ""
+				if scope != "title" && scope != "summary" {
+					raw = c.Text(ch)
+				}
 				hits = append(hits, newSearchHit(doc, ch, raw, scope, words(query), 0))
+			} else if scope == "all" {
+				if raw := c.Text(ch); re.MatchString(raw) {
+					hits = append(hits, newSearchHit(doc, ch, raw, scope, words(query), 0))
+				}
 			}
 			if limit > 0 && len(hits) >= limit {
 				return hits
@@ -562,19 +783,6 @@ func (c *Corpus) searchRegex(query, product, version, scope string, limit int, d
 		}
 	}
 	return hits
-}
-
-// fuzzyCount counts the words within fuzzy edits of w. A distance of 0 counts
-// only exact matches (the same as the word frequency), 1 also a single
-// character typo, 2 also two.
-func fuzzyCount(text []string, w string, fuzzy int) int {
-	n := 0
-	for _, v := range text {
-		if edlib.LevenshteinDistance(w, v) <= fuzzy {
-			n++
-		}
-	}
-	return n
 }
 
 func count(list []string, s string) int {
@@ -645,22 +853,17 @@ cmds:
 // DefineTerm looks up a term by its full name or one of its aliases. If
 // nothing matches exactly, all terms containing the query are returned. If
 // docIDs is non-empty, only terms mentioned in the chapters of the documents
-// with those ids are returned; otherwise the whole glossary is searched.
+// with those ids are returned (see DocsUsing); otherwise the whole glossary is
+// searched. Finish must have been called.
 func (c *Corpus) DefineTerm(term string, docIDs []string) []GlossaryEntry {
 	t := strings.ToLower(strings.TrimSpace(term))
 	inScope := func(e *GlossaryEntry) bool {
 		if len(docIDs) == 0 {
 			return true
 		}
-		for i := range c.Documents {
-			doc := &c.Documents[i]
-			if !docIn(docIDs, doc.ID) {
-				continue
-			}
-			for j := range doc.Chapters {
-				if sliceContains(c.termsIn(doc.Chapters[j].Prose), e.Term) {
-					return true
-				}
+		for _, id := range c.termDocs[e.Term] {
+			if slices.Contains(docIDs, id) {
+				return true
 			}
 		}
 		return false
@@ -708,14 +911,4 @@ func (c *Corpus) GlossaryFor(terms []string) []GlossaryEntry {
 		}
 	}
 	return out
-}
-
-// sliceContains reports whether list holds s.
-func sliceContains(list []string, s string) bool {
-	for _, v := range list {
-		if v == s {
-			return true
-		}
-	}
-	return false
 }

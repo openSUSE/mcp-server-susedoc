@@ -66,3 +66,42 @@ func TestServedText(t *testing.T) {
 		"### Unknown\n\n### Explicit {#explicit}\n\n### After {#after}\n",
 		ServedText(text, ch, refs))
 }
+
+func TestTextStore(t *testing.T) {
+	s := &textStore{}
+	texts := []string{"# One\nfirst", "", "# Zwei\nzweiter Absatz – äöü"}
+	var refs []textRef
+	for _, text := range texts {
+		refs = append(refs, s.memRef(text))
+	}
+	for i, r := range refs {
+		assert.Equal(t, texts[i], s.get(r), "text %d", i)
+	}
+	assert.NoError(t, s.close())
+	assert.Empty(t, s.get(refs[0]), "the texts are dropped by close")
+}
+
+func TestFinishTwice(t *testing.T) {
+	c := NewCorpus()
+	defer c.Close()
+	add := func(id, text string) {
+		c.Add(Part{
+			Documents: []Document{{ID: id, Chapters: []Chapter{{ID: "ch", Title: id, LinesKey: id, Start: 1, End: 1, Prose: text}}}},
+			Glossary:  []GlossaryEntry{{Term: "Pacemaker", WhatIs: "A cluster resource manager."}},
+			Lines:     map[string][]string{id: {text}},
+		})
+	}
+	add("first", "Pacemaker runs the cluster.")
+	c.Finish()
+	add("second", "Pacemaker again.")
+	c.Finish()
+
+	for _, d := range c.Documents {
+		ch := &d.Chapters[0]
+		assert.Empty(t, ch.Prose, d.ID)
+		assert.Len(t, c.GlossaryForChapter(ch), 1, "%s keeps its glossary terms", d.ID)
+	}
+	assert.Equal(t, []string{"first", "second"}, c.DocsUsing("Pacemaker"))
+	assert.Len(t, c.Search("pacemaker", "", "", "", 0, 0, false, nil), 2)
+	assert.Equal(t, "Pacemaker runs the cluster.", c.Text(&c.Documents[0].Chapters[0]))
+}

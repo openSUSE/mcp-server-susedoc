@@ -9,9 +9,12 @@ import (
 	"regexp"
 	"strings"
 
+	"mcp-server-susedoc/internal/debug"
 	"mcp-server-susedoc/internal/docparse"
 	"mcp-server-susedoc/internal/docparse/markdown"
 )
+
+var debugf = debug.New("text-import")
 
 var reUnderline = regexp.MustCompile(`^(?:={3,}|-{3,})\s*$`)
 
@@ -74,6 +77,7 @@ func ReadFile(p string) (docparse.Part, error) {
 	if len(doc.Chapters) > 0 {
 		doc.Summary = doc.Chapters[0].Summary
 	}
+	debugf("read %s: document %s with %d chapters", p, doc.ID, len(doc.Chapters))
 	return docparse.Part{Documents: []docparse.Document{doc}, Lines: map[string][]string{p: lines}}, nil
 }
 

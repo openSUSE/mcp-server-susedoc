@@ -20,6 +20,8 @@ import (
 // warnf reports content that is dropped.
 var warnf = debug.NewWarn("markdown")
 
+var debugf = debug.New("markdown-import")
+
 // ReadFile reads the markdown file p. root is the directory p was found in,
 // or "" if p was named directly. A combined file (see combine.sh) is split
 // into its sources if it was named directly and skipped otherwise, as its
@@ -297,6 +299,7 @@ func Build(segs []Segment) docparse.Part {
 		if doc.ID == "" {
 			doc.ID = documentID(groups[g][0].file)
 		}
+		debugf("document %s: %d chapters", doc.ID, len(doc.Chapters))
 		p.Documents = append(p.Documents, doc)
 		p.Glossary = append(p.Glossary, doc.Glossary...)
 	}

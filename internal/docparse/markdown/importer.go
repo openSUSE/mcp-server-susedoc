@@ -39,6 +39,7 @@ func (Importer) Import(ctx context.Context, files []docparse.Source) (docparse.P
 			errs = append(errs, fmt.Errorf("skipping %s: %w", f.Path, err))
 			continue
 		}
+		debugf("read %d segments from %s", len(s), f.Path)
 		segs = append(segs, s...)
 	}
 	return Build(segs), errors.Join(errs...)

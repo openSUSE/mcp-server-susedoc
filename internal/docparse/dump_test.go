@@ -28,11 +28,12 @@ func TestDumpLoad(t *testing.T) {
 	assert.NotContains(t, buf.String(), `"prose"`)
 	got := NewCorpus()
 	require.NoError(t, got.Load(&buf))
+	ch := &got.Documents[0].Chapters[0]
+	assert.Equal(t, "# Intro\nInstall foo.", ch.Prose, "without ProseOf the markdown is the prose")
 	got.Finish()
 
-	ch := &got.Documents[0].Chapters[0]
+	assert.Empty(t, ch.Prose, "Finish drops the prose")
 	assert.Equal(t, "# Intro\nInstall foo.", got.Text(ch))
-	assert.Equal(t, "# Intro\nInstall foo.", ch.Prose, "without ProseOf the markdown is the prose")
 	assert.Equal(t, []string{"zypper in foo"}, ch.Commands)
 	assert.Equal(t, c.Documents[0].Distro, got.Documents[0].Distro)
 	if e := got.DefineTerm("foo", nil); assert.Len(t, e, 1) {
